@@ -102,7 +102,21 @@ class SidePanelMixin:
         self.chat_pane = ctk.CTkFrame(side, fg_color="transparent")
         self.chat_pane.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
         self.chat_pane.grid_columnconfigure(0, weight=1)
-        self.chat_pane.grid_rowconfigure(0, weight=1)
+        self.chat_pane.grid_rowconfigure(1, weight=1)
+        self.chat_search_var = ctk.StringVar(value="")
+        self.chat_search = ctk.CTkEntry(
+            self.chat_pane,
+            textvariable=self.chat_search_var,
+            placeholder_text="Поиск по беседам",
+            height=28,
+            border_width=0,
+            fg_color=FIELD,
+            text_color=TEXT,
+            font=self._font(12),
+        )
+        self.chat_search.grid(row=0, column=0, columnspan=2, sticky="ew", pady=(0, 6))
+        self.chat_search.bind("<Escape>", self._clear_chat_search)
+        self.chat_search_var.trace_add("write", self._on_chat_search_changed)
         self.file_pane = ctk.CTkFrame(side, fg_color="transparent")
         self.file_pane.grid(row=3, column=0, sticky="nsew", padx=8, pady=(0, 8))
         self.file_pane.grid_columnconfigure(0, weight=1)
@@ -137,11 +151,11 @@ class SidePanelMixin:
         self._build_file_util_panel()
         self._hide_file_util_panel()
         self.chat_tree = ttk.Treeview(self.chat_pane, show="tree", selectmode="browse", style="Chats.Treeview")
-        self.chat_tree.grid(row=0, column=0, sticky="nsew")
+        self.chat_tree.grid(row=1, column=0, sticky="nsew")
         chat_scroll = ctk.CTkScrollbar(
             self.chat_pane, command=self.chat_tree.yview, fg_color=PANEL, button_color=BUTTON, button_hover_color=BUTTON_HOVER
         )
-        chat_scroll.grid(row=0, column=1, sticky="ns", padx=(4, 0))
+        chat_scroll.grid(row=1, column=1, sticky="ns", padx=(4, 0))
         self.chat_tree.configure(yscrollcommand=chat_scroll.set)
         self.chat_tree.bind("<<TreeviewSelect>>", self._on_chat_select)
         self.chat_tree.bind("<Button-3>", self._chat_menu)

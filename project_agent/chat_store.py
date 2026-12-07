@@ -6,9 +6,11 @@
 ``_schedule_chat_save``/``_run_chat_save`` с паузой ``CHAT_SAVE_DELAY_MS``,
 немедленная ``_store_chat`` → ``_write_chat``),
 список чатов в боковой панели (``_refresh_chat_list``, ``_style_chat_groups``,
-``_on_chat_select``), открытие и восстановление (``_open_chat``,
-``_restore_last_chat``), память о последнем чате (``_remember_last_chat``,
-``_prune_last_chats``) и удаление (``delete_chat_item``).
+``_on_chat_select``), поиск по беседам (``_on_chat_search_changed``,
+``_refresh_chat_list`` с запросом, ``chat_search_rows``), открытие
+и восстановление (``_open_chat``, ``_restore_last_chat``), память
+о последнем чате (``_remember_last_chat``, ``_prune_last_chats``) и удаление
+(``delete_chat_item``).
 
 Модуль **не импортирует** ``project_agent.app`` (иначе цикл). Всё нужное
 приходит через ``self`` — экземпляр ``App``: ``chat_tree``, ``chat_id``,
@@ -31,7 +33,15 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from project_agent.chats import delete_chat, group_chats, list_chats, load_chat, rename_chat, save_chat
+from project_agent.chats import (
+    delete_chat,
+    group_chats,
+    list_chats,
+    load_chat,
+    rename_chat,
+    save_chat,
+    search_chats,
+)
 from project_agent.checkpoints import delete_checkpoints
 from project_agent.config import folder_key, save_last_chats
 from project_agent.dialogs import ConfirmDialog, NameDialog
@@ -41,9 +51,38 @@ from project_agent.ui_widgets import _tone
 
 _GROUP_PREFIX = "__group__:"
 _GROUP_INDENT = "   "
+_EMPTY_IID = f"{_GROUP_PREFIX}empty"
+_TITLE_GROUP = f"{_GROUP_PREFIX}title"
+_TEXT_GROUP = f"{_GROUP_PREFIX}text"
 # Пауза перед отложенной записью чата: за один ход строк в ленте много,
 # а полная перезапись файла на каждую — квадратичная цена.
 CHAT_SAVE_DELAY_MS = 800
+# Пауза перед поиском по беседам: пока человек печатает, ленту не читаем.
+CHAT_SEARCH_DELAY_MS = 220
+
+
+def chat_search_rows(by_title: list[dict], by_text: list[dict]) -> list[tuple[str, str, str, str, bool]]:
+    """Строки дерева чатов для результатов поиска.
+
+    Элемент — ``(родитель, iid, подпись, заголовок беседы, это группа)``.
+    Заголовок нужен отдельно: у совпадений в ленте подпись содержит ещё
+    и фрагмент, а переименование и удаление должны показывать чистое название.
+    """
+    rows: list[tuple[str, str, str, str, bool]] = []
+    for group_iid, label, items in (
+        (_TITLE_GROUP, "Названия", by_title),
+        (_TEXT_GROUP, "В диалогах", by_text),
+    ):
+        if not items:
+            continue
+        rows.append(("", group_iid, f"{_GROUP_INDENT}{label}", "", True))
+        for item in items:
+            title = str(item.get("title") or "")
+            snippet = str(item.get("snippet") or "")
+            rows.append((group_iid, str(item["id"]), f"{title} — {snippet}" if snippet else title, title, False))
+    if not rows:
+        rows.append(("", _EMPTY_IID, f"{_GROUP_INDENT}Ничего не найдено", "", True))
+    return rows
 
 
 class ChatStoreMixin:
@@ -96,6 +135,7 @@ class ChatStoreMixin:
         self.agent.reset_session(announce=False)
         self._apply_context(0, self.context_limit, False)
         self._remember_last_chat()
+        self._reset_chat_search()
         self._refresh_chat_list()
         self._fit_labels()
         self.set_status("Новый чат")
@@ -153,23 +193,104 @@ class ChatStoreMixin:
         self._chat_list_lock = True
         try:
             self.chat_tree.delete(*self.chat_tree.get_children())
+            self._chat_titles = {}
             self._style_chat_groups()
             if self.project is None:
                 return
-            for key, label, items in group_chats(list_chats(str(self.project))):
-                group_iid = f"{_GROUP_PREFIX}{key}"
-                # Пробелы в начале дают отступ заголовка; беседы идут без отступа
-                self.chat_tree.insert(
-                    "", "end", iid=group_iid, text=f"{_GROUP_INDENT}{label}", open=True, tags=("group",)
-                )
-                for item in items:
-                    self.chat_tree.insert(group_iid, "end", iid=item["id"], text=item["title"])
+            query = self._chat_search_query()
+            if query:
+                by_title, by_text = search_chats(str(self.project), query)
+                for parent, iid, text, title, is_group in chat_search_rows(by_title, by_text):
+                    self._insert_chat_row(parent, iid, text, title, is_group)
+            else:
+                for key, label, items in group_chats(list_chats(str(self.project))):
+                    group_iid = f"{_GROUP_PREFIX}{key}"
+                    # Пробелы в начале дают отступ заголовка; беседы идут без отступа
+                    self._insert_chat_row("", group_iid, f"{_GROUP_INDENT}{label}", "", True)
+                    for item in items:
+                        self._insert_chat_row(group_iid, item["id"], item["title"], item["title"], False)
             if self.chat_id and self.chat_tree.exists(self.chat_id):
                 self.chat_tree.selection_set(self.chat_id)
                 self.chat_tree.focus(self.chat_id)
                 self.chat_tree.see(self.chat_id)
         finally:
             self._chat_list_lock = False
+
+    def _insert_chat_row(self, parent: str, iid: str, text: str, title: str, is_group: bool) -> None:
+        if is_group:
+            self.chat_tree.insert(parent, "end", iid=iid, text=text, open=True, tags=("group",))
+            return
+        self.chat_tree.insert(parent, "end", iid=iid, text=text)
+        # Заголовок запоминаем до перерисовки: в результатах поиска подпись
+        # строки содержит фрагмент, а диалогам нужно чистое название.
+        self._chat_titles[iid] = title or text
+
+    def _chat_row_title(self, chat_id: str) -> str:
+        """Заголовок беседы из последней отрисовки списка (без фрагмента поиска)."""
+        titles = getattr(self, "_chat_titles", None) or {}
+        if chat_id in titles:
+            return titles[chat_id]
+        if hasattr(self, "chat_tree") and self.chat_tree.exists(chat_id):
+            return str(self.chat_tree.item(chat_id, "text") or "")
+        return self.chat_title if chat_id == self.chat_id else ""
+
+    def _chat_search_query(self) -> str:
+        return " ".join(str(getattr(self, "_chat_query", "") or "").split())
+
+    def _on_chat_search_changed(self, *_args) -> None:
+        """Поле поиска: содержимое обновляем после паузы, очистку — сразу."""
+        if getattr(self, "_chat_search_mute", False):
+            return
+        raw = str(self.chat_search_var.get() or "") if hasattr(self, "chat_search_var") else ""
+        if raw == getattr(self, "_chat_query", ""):
+            return
+        self._chat_query = raw
+        if not self._chat_search_query():
+            self._cancel_chat_search()
+            self._refresh_chat_list()
+            return
+        self._schedule_chat_search()
+
+    def _schedule_chat_search(self) -> None:
+        self._cancel_chat_search()
+        try:
+            self._chat_search_job = self.after(CHAT_SEARCH_DELAY_MS, self._run_chat_search)
+        except Exception:
+            # Нет цикла Tk (тесты, ранний старт) — обновляем сразу.
+            self._chat_search_job = None
+            self._refresh_chat_list()
+
+    def _run_chat_search(self) -> None:
+        self._chat_search_job = None
+        self._refresh_chat_list()
+
+    def _cancel_chat_search(self) -> None:
+        job = getattr(self, "_chat_search_job", None)
+        if job is None:
+            return
+        self._chat_search_job = None
+        try:
+            self.after_cancel(job)
+        except Exception:
+            pass
+
+    def _reset_chat_search(self) -> None:
+        """Сбросить поиск без перерисовки — список обновляет вызвавший метод."""
+        self._cancel_chat_search()
+        self._chat_query = ""
+        var = getattr(self, "chat_search_var", None)
+        if var is None or not str(var.get() or ""):
+            return
+        self._chat_search_mute = True
+        try:
+            var.set("")
+        finally:
+            self._chat_search_mute = False
+
+    def _clear_chat_search(self, _event=None):
+        self._reset_chat_search()
+        self._refresh_chat_list()
+        return "break"
 
     def _style_chat_groups(self) -> None:
         if not hasattr(self, "chat_tree"):
@@ -218,6 +339,8 @@ class ChatStoreMixin:
         self.checkpoints.load(self.chat_id, str(self.project))
         self._sync_checkpoint_marks()
         self._show_transcript()
+        # Открыли беседу из результатов поиска — показать место находки, а не хвост.
+        self.reveal_chat_search(self._chat_search_query())
         from project_agent.tools import normalize_agent_mode
 
         self.agent._agent_mode = normalize_agent_mode(self.collect_settings().get("agent_mode"))
@@ -325,13 +448,7 @@ class ChatStoreMixin:
     def rename_chat_item(self, chat_id: str) -> None:
         if self.running or not chat_id or str(chat_id).startswith(_GROUP_PREFIX):
             return
-        if hasattr(self, "chat_tree") and self.chat_tree.exists(chat_id):
-            old = str(self.chat_tree.item(chat_id, "text") or "")
-        elif chat_id == self.chat_id:
-            old = self.chat_title
-        else:
-            record = load_chat(chat_id)
-            old = record["title"] if record else ""
+        old = self._chat_row_title(chat_id)
         name = self._ask_chat_title(old)
         if not name or name == old:
             return
@@ -360,7 +477,7 @@ class ChatStoreMixin:
     def delete_chat_item(self, chat_id: str) -> None:
         if self.running or not chat_id:
             return
-        title = self.chat_tree.item(chat_id, "text") if self.chat_tree.exists(chat_id) else self.chat_title
+        title = self._chat_row_title(chat_id) or self.chat_title
         dialog = ConfirmDialog(self, title or "Чат", "Удалить этот чат?")
         self._dialog = dialog
         self.wait_window(dialog)

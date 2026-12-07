@@ -213,19 +213,61 @@ class ChatViewMixin:
         self.open_chat_search()
         return "break"
 
-    def open_chat_search(self) -> None:
+    def open_chat_search(self, query: str | None = None, focus: bool = True) -> None:
+        """Показать полоску поиска по ленте. ``focus=False`` — не забирать фокус."""
         if not hasattr(self, "search_bar"):
             return
         self._search_open = True
         self.search_bar.grid()
-        try:
-            self.search_entry.focus_set()
-            self.search_entry.select_range(0, "end")
-        except tk.TclError:
-            pass
+        if query is not None:
+            try:
+                self.search_var.set(query)
+            except tk.TclError:
+                pass
+        if focus:
+            try:
+                self.search_entry.focus_set()
+                self.search_entry.select_range(0, "end")
+            except tk.TclError:
+                pass
         self._run_chat_search()
 
-    def close_chat_search(self, _event=None):
+    def _chat_text_has(self, needle: str) -> bool:
+        """Есть ли подстрока в отрисованной ленте (без открытия поиска)."""
+        box = getattr(self, "chat", None)
+        if box is None:
+            return False
+        try:
+            text = box._textbox.get("1.0", "end-1c")
+        except tk.TclError:
+            return False
+        return needle.casefold() in text.casefold()
+
+    def reveal_chat_search(self, query: str) -> None:
+        """Открыть ленту на найденной фразе: подсветить совпадения и прыгнуть к первому.
+
+        Поиск по списку бесед словесный и прощает markdown-разметку, а поиск
+        по ленте ищет точную подстроку. Поэтому сначала пробуем всю фразу, затем
+        слова запроса от длинного к короткому, и только если в ленте нет ничего
+        (совпало название беседы) — оставляем ленту как есть.
+        """
+        needle = " ".join(str(query or "").split())
+        if not needle:
+            return
+        words = sorted({word for word in needle.split()}, key=len, reverse=True)
+        for candidate in [needle, *[word for word in words if word != needle]]:
+            if not self._chat_text_has(candidate):
+                continue
+            # Фокус уходит в поле поиска: сразу видно счётчик и работают ↑/↓.
+            self.open_chat_search(candidate)
+            return
+        # В этой ленте ничего не нашлось (совпало название беседы): запрос
+        # в полоске относится к прошлой беседе — убираем её вместе с подсветкой,
+        # не забирая фокус у поля ввода.
+        if self._search_open:
+            self.close_chat_search(focus_task=False)
+
+    def close_chat_search(self, _event=None, focus_task: bool = True):
         if not hasattr(self, "search_bar"):
             return None
         self._search_open = False
@@ -235,10 +277,11 @@ class ChatViewMixin:
         self._search_index = -1
         self._search_query = ""
         self.search_count.configure(text="")
-        try:
-            self.task._textbox.focus_set()
-        except tk.TclError:
-            pass
+        if focus_task:
+            try:
+                self.task._textbox.focus_set()
+            except tk.TclError:
+                pass
         return "break"
 
     def _clear_search_marks(self) -> None:

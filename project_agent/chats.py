@@ -457,3 +457,112 @@ def delete_chat(chat_id: str) -> None:
     path = chat_path(chat_id)
     if path.is_file():
         path.unlink()
+
+
+# --- Поиск по беседам -------------------------------------------------------
+# Текст ленты кэшируется по (mtime, size): при вводе запроса буква за буквой
+# один и тот же файл иначе разбирался бы на каждый символ, а json.loads файла
+# до 4 МБ — самая дорогая часть поиска.
+SEARCH_LIMIT = 60
+# Сколько символов ленты брать в кэш одного чата и во весь кэш целиком.
+SEARCH_TEXT_CHARS = 2_000_000
+SEARCH_CACHE_CHARS = 8_000_000
+SEARCH_BEFORE = 30
+SEARCH_AFTER = 40
+# Что может стоять между словами запроса в ленте: пробелы и markdown-разметка.
+SEARCH_GAP = r"[\s*_`~#>|-]+"
+_SEARCH_CACHE: dict[str, tuple[float, int, str]] = {}
+
+
+def _search_pattern(query: str):
+    """Шаблон по словам запроса: между словами пробелы или markdown-разметка.
+
+    Лента хранит текст как есть, поэтому внутри фразы может стоять ``**``,
+    обратная кавычка или ``#``: без этого класс-разделителя запрос «Версия 3.1.0
+    теперь» не находил строку ``**Версия 3.1.0** теперь ...``. Разделитель стоит
+    между словами, поэтому начало и конец совпадения по-прежнему указывают
+    на текст, а не на служебные символы.
+    """
+    words = [word for word in str(query or "").split() if word]
+    if not words:
+        return None
+    return re.compile(SEARCH_GAP.join(re.escape(word) for word in words), re.IGNORECASE)
+
+
+def _cache_search_text(key: str, mtime: float, size: int, text: str) -> None:
+    total = len(text) + sum(len(item[2]) for item in _SEARCH_CACHE.values())
+    while _SEARCH_CACHE and total > SEARCH_CACHE_CHARS:
+        total -= len(_SEARCH_CACHE.pop(next(iter(_SEARCH_CACHE)))[2])
+    _SEARCH_CACHE[key] = (mtime, size, text)
+
+
+def chat_search_text(chat_id: str) -> str:
+    """Текст ленты беседы для поиска — только `lines`, без ключей JSON и `messages`."""
+    path = chat_path(chat_id)
+    try:
+        stat = path.stat()
+    except OSError:
+        return ""
+    cached = _SEARCH_CACHE.get(str(path))
+    if cached is not None and cached[0] == stat.st_mtime and cached[1] == stat.st_size:
+        return cached[2]
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return ""
+    lines = _clean_lines(data.get("lines") if isinstance(data, dict) else None)
+    text = "\n".join(lines)[:SEARCH_TEXT_CHARS]
+    _cache_search_text(str(path), stat.st_mtime, stat.st_size, text)
+    return text
+
+
+def search_snippet(text: str, pattern) -> str:
+    """Фрагмент вокруг первого совпадения: до 30 символов слева и 40 справа.
+
+    Окно ограничено строкой ленты, в которой нашлась фраза: из склеенного
+    текста в него попадали метка времени (она дописывается отдельной строкой)
+    и начало соседнего сообщения — находка выглядела мусорно. Фразу, которая
+    сама занимает несколько строк, окно не обрезает.
+    """
+    match = pattern.search(text)
+    if match is None:
+        return ""
+    head = text.rfind("\n", 0, match.start()) + 1
+    tail = text.find("\n", match.end())
+    if tail < 0:
+        tail = len(text)
+    start = max(head, match.start() - SEARCH_BEFORE)
+    end = min(tail, match.end() + SEARCH_AFTER)
+    piece = " ".join(text[start:end].split())
+    if not piece:
+        return ""
+    return f"{'…' if start > head else ''}{piece}{'…' if end < tail else ''}"
+
+
+def search_chats(project_dir: str, query: str, limit: int = SEARCH_LIMIT) -> tuple[list[dict], list[dict]]:
+    """Найти беседы проекта по названию и по строкам ленты.
+
+    Первый список — совпадения в названиях (их хватает префикса файла), второй —
+    совпадения в ленте, у каждого в поле ``snippet`` фрагмент вокруг находки.
+    Беседа с совпавшим названием во второй список не попадает: иначе она стоит
+    в списке дважды и непонятно, зачем.
+    """
+    pattern = _search_pattern(query)
+    if pattern is None:
+        return [], []
+    by_title: list[dict] = []
+    by_text: list[dict] = []
+    for item in list_chats(project_dir):
+        if pattern.search(item["title"]):
+            by_title.append(dict(item))
+            continue
+        if len(by_text) >= limit:
+            # Лимит набран: файлы дальше не читаем, но названия ещё проверяем.
+            continue
+        snippet = search_snippet(chat_search_text(item["id"]), pattern)
+        if not snippet:
+            continue
+        found = dict(item)
+        found["snippet"] = snippet
+        by_text.append(found)
+    return by_title[:limit], by_text

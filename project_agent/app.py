@@ -154,6 +154,10 @@ class App(ChatStoreMixin, OutputPanelMixin, ChatViewMixin, SidePanelMixin, Edito
         self._chat_list_lock = False
         self._chat_save_job = None
         self._chat_save_pending = False
+        self._chat_query = ""
+        self._chat_search_job = None
+        self._chat_search_mute = False
+        self._chat_titles: dict[str, str] = {}
         self._stream_open = False
         self._stream_origin = "1.0"
         self._stream_body_at = "1.0"
@@ -389,6 +393,8 @@ class App(ChatStoreMixin, OutputPanelMixin, ChatViewMixin, SidePanelMixin, Edito
     def _show_folder(self) -> None:
         self._fit_labels()
         self._refresh_tree()
+        # Беседы другой папки: запрос из прошлого проекта к ним не относится.
+        self._reset_chat_search()
         self._refresh_chat_list()
         self._refresh_index_label()
         self._refresh_rules_label()
